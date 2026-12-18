@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { contentText } from "@earendil-works/pi-ai";
+import { convertToLlm, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { checkpointSummary, keptStart, summaryPayload, trailingMessages, withKimiLongCache, withSharedPrefixCache } from "../cached-request.ts";
 
 const user = (text: string, timestamp: number) => ({ role: "user", content: text, timestamp }) as AgentMessage;
@@ -73,6 +74,49 @@ test("fields an earlier extension added to the agent's request are sent with the
 		payload: { model: "gpt", service_tier: "priority", input },
 		sharedPrefix: false,
 	});
+});
+
+test("Responses reuses the tools and effort actually sent, without relaxing the prefix check", () => {
+	const read = { type: "function", name: "read" };
+	const ask = { type: "function", name: "ask_user_question" };
+	const code = { type: "custom", name: "codemode", description: "Run JS" };
+	const tools = [read, ask, code];
+	const transcript = [{ role: "system", toolsAdded: tools }, user("hi", 1)] as AgentMessage[];
+	const captured = {
+		tools: [ask, code],
+		reasoning: { effort: "persistent", summary: "auto" },
+		input: [{ role: "user", content: "hi" }],
+	};
+	const prefix = { key: "input", payload: captured, transcript, thinkingLevel: "xhigh" };
+	const input = [...captured.input, { role: "assistant", content: "hello" }, { role: "user", content: "summarize" }];
+	const rebuilt = { tools, reasoning: { effort: "xhigh", summary: "auto" }, input, max_output_tokens: 8000 };
+	const build = (params: unknown) => summaryPayload(params, prefix, undefined, none);
+	assert.deepEqual(build(rebuilt), { payload: { ...captured, input, max_output_tokens: 8000 }, sharedPrefix: false });
+	assert.equal(rebuilt.tools.length, 3);
+	assert.equal(rebuilt.reasoning.effort, "xhigh");
+	for (const changed of [[read, code], [code, ask], [ask, { ...code, description: "changed" }], [ask, code, { name: "new" }]]) {
+		assert.equal(reason(build({ ...rebuilt, tools: changed })), 'request field "tools" differs');
+	}
+	assert.equal(reason(build({ ...rebuilt, reasoning: { effort: "low", summary: "auto" } })), 'request field "reasoning" differs');
+	assert.equal(reason(build({ ...rebuilt, reasoning: { effort: "xhigh", summary: "detailed" } })), 'request field "reasoning" differs');
+	assert.equal(reason(build({ ...rebuilt, input: [{ role: "user", content: "edited" }, ...input.slice(1)] })), "message 0 differs");
+});
+
+test("a later context hook can append to Pi's checkpoint, not replace it or edit a user message", () => {
+	const checkpoint = { role: "compactionSummary", summary: "saved work", timestamp: 1, tokensBefore: 100 } as const;
+	const turn = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
+	const summary = (text: string) => turn(contentText(convertToLlm([{ ...checkpoint, summary: text }])[0].content));
+	const developer = { role: "developer", content: "system" };
+	const captured = { input: [developer, summary("saved work\n\n[pi-repl-mode] REPL is still alive."), turn("continue")] };
+	const prefix = { key: "input", payload: captured, transcript: [checkpoint, user("continue", 2)] };
+	const instruction = turn("summarize");
+	const input = [developer, summary("saved work"), turn("continue"), instruction];
+	const build = (items: unknown[]) => summaryPayload({ input: items }, prefix, undefined, none);
+	assert.deepEqual(build(input), { payload: { input: [...captured.input, instruction] }, sharedPrefix: false });
+	assert.deepEqual(input[1], summary("saved work"));
+	assert.equal(reason(build(input.with(1, summary("different")))), "message 1 differs");
+	assert.equal(reason(build(input.with(2, turn("edited")))), "message 2 differs");
+	assert.equal(reason(summaryPayload({ input }, { ...prefix, transcript: [user("saved work", 1)] }, undefined, none)), "message 1 differs");
 });
 
 test("a GPT summary request gets the project's 12-hour prefix before it is compared with the agent's request", () => {

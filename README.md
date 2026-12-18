@@ -187,7 +187,9 @@ Where the two cost about the same, the difference is in what the summary was wri
 1. Same model as the last request, and the conversation only grew since then. New messages and extension notices are fine. Edits, `/tree`, a model switch, or a context overflow are not.
 2. The last request used the cache, and the cache hasn't expired.
 3. The instruction can quote where the kept messages start (below).
-4. The rebuilt request is identical to the last one up to the new part. This runs on the exact request Pi would send, using Pi's own serializer, so a different thinking level (on most models), an edited message, or a field another extension changed all count. Nothing is sent when it fails.
+4. The rebuilt request is identical to the last one up to the new part. This runs on the exact request Pi would send, using Pi's own serializer. An edited message, a changed tool definition, or a different thinking level (on most models) fails the check. Nothing is sent when it fails.
+
+On the Responses API, Pi can hide tools after the extension sees the transcript. Other extensions can also override the reasoning effort or append a notice to a previous compaction summary. Before comparing requests, the extension reapplies those changes from the last request. It still checks the full prefix, including the tools the model saw.
 
 If any check fails, Pi's own compaction runs. When compacting before expiry, nothing runs and the cache cools.
 

@@ -42,6 +42,7 @@ import {
 interface CapturedRequest {
 	transcript: AgentMessage[];
 	payload?: Payload;
+	thinkingLevel?: string;
 	model: Model<Api>;
 	at: number;
 }
@@ -221,7 +222,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
 		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
 		if (isKimiOnMoonshot(ctx.model)) payload = withKimiLongCache(payload);
-		if (transcript) captured = { transcript, payload, model: ctx.model, at: Date.now() };
+		if (transcript) captured = { transcript, payload, thinkingLevel: pi.getThinkingLevel(), model: ctx.model, at: Date.now() };
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
@@ -274,7 +275,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		if (request.payload) {
 			const key = messageArrayKey(request.payload);
 			if (!key) return { reason: `${request.model.api} requests are not supported` };
-			prefix = { payload: request.payload, key };
+			prefix = { payload: request.payload, key, transcript: request.transcript, thinkingLevel: request.thinkingLevel };
 		}
 		const trailing = trailingMessages(entries, request.transcript);
 		if ("reason" in trailing) return { reason: `the conversation changed since the last request: ${trailing.reason}` };

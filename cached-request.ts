@@ -21,6 +21,8 @@ export type Payload = Record<string, unknown>;
 export interface CachedPrefix {
 	payload: Payload;
 	key: string;
+	transcript?: AgentMessage[];
+	thinkingLevel?: string;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -118,6 +120,50 @@ export function withKimiLongCache(payload: Payload): Payload {
 	return { ...payload, prompt_cache_options: { mode: "implicit", ttl: "1h" } };
 }
 
+// Reapply request-only changes to the fresh payload before checking the entire prefix.
+function restoreResponsesProjection(payload: Payload, prefix: CachedPrefix): void {
+	const { payload: captured, transcript, thinkingLevel } = prefix;
+	if (!transcript || !Array.isArray(captured.input) || !Array.isArray(payload.input)) return;
+
+	// Pi applies hiddenDeclarations after context_with_system. Only drop names from
+	// that transcript; keep the rebuilt definitions so edits and reordering still fail.
+	if (Array.isArray(captured.tools) && Array.isArray(payload.tools) && captured.tools.length < payload.tools.length) {
+		const hidden = new Set<string>();
+		for (const message of transcript) {
+			if (message.role === "system") for (const tool of message.toolsAdded ?? []) hidden.add(tool.name);
+		}
+		for (const tool of captured.tools) if (isPlainObject(tool) && typeof tool.name === "string") hidden.delete(tool.name);
+		payload.tools = payload.tools.filter((tool) => !isPlainObject(tool) || typeof tool.name !== "string" || !hidden.has(tool.name));
+	}
+
+	// A provider hook may override Pi's effort. Don't undo a subsequent thinking-level change.
+	if (
+		thinkingLevel && isPlainObject(payload.reasoning) && payload.reasoning.effort === thinkingLevel &&
+		isPlainObject(captured.reasoning) && typeof captured.reasoning.effort === "string"
+	) {
+		payload.reasoning = { ...payload.reasoning, effort: captured.reasoning.effort };
+	}
+
+	// A later context hook can append a notice inside the previous checkpoint. Match
+	// Pi's rendering of that checkpoint, never an arbitrary user turn or an edited summary.
+	const checkpoint = transcript.find((m) => m.role !== "system");
+	if (checkpoint?.role !== "compactionSummary" || !checkpoint.summary) return;
+	const index = payload.input.findIndex((item) => isPlainObject(item) && item.role === "user");
+	const item = payload.input[index];
+	const sent = captured.input[index];
+	if (!isPlainObject(item) || !isPlainObject(sent) || !Array.isArray(item.content) || !Array.isArray(sent.content)) return;
+	const block = item.content[0];
+	const original = sent.content[0];
+	if (!isPlainObject(block) || block.type !== "input_text" || !isPlainObject(original) || typeof original.text !== "string") return;
+	if (block.text === original.text) return;
+	const text = contentText(convertToLlm([checkpoint])[0].content);
+	const start = text.lastIndexOf(checkpoint.summary);
+	if (block.text !== text || start < 0) return;
+	const end = start + checkpoint.summary.length;
+	if (!original.text.startsWith(text.slice(0, end) + "\n") || !original.text.endsWith(text.slice(end))) return;
+	payload.input = payload.input.with(index, { ...item, content: item.content.with(0, { ...block, text: original.text }) });
+}
+
 export function summaryPayload(
 	params: unknown,
 	prefix: CachedPrefix,
@@ -129,6 +175,7 @@ export function summaryPayload(
 	const sharedPrefix = shared !== params;
 	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
 	const payload = { ...shared, ...Object.fromEntries(missing.map((field) => [field, prefix.payload[field]])) };
+	if (prefix.key === "input") restoreResponsesProjection(payload, prefix);
 	const mismatch = prefixMismatch(prefix.payload, payload, prefix.key, cacheNeutral);
 	return mismatch ? { ...mismatch, sharedPrefix } : { payload, sharedPrefix };
 }
