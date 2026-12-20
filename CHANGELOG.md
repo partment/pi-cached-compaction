@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Hidden tools on Chat Completions and Anthropic** — The summary request now restores tools that an extension hid from request declarations for every supported request shape (Responses, Chat Completions function and custom tools, Anthropic tool definitions), and restores notices appended to the previous checkpoint in `messages`. These requests previously failed the `tools` prefix check and fell back to Pi's own compaction.
+
 ## [0.2.0] - 2026-10-23
 
 ### Highlights

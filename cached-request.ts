@@ -120,10 +120,39 @@ export function withKimiLongCache(payload: Payload): Payload {
 	return { ...payload, prompt_cache_options: { mode: "implicit", ttl: "1h" } };
 }
 
+// The declared tool's name in each shape Pi sends: Responses and Anthropic put it on
+// the tool, Chat Completions nest it under `function` or `custom`.
+function toolDeclarationName(tool: unknown): string | undefined {
+	if (!isPlainObject(tool)) return undefined;
+	if (typeof tool.name === "string") return tool.name;
+	for (const nested of [tool.function, tool.custom, tool.toolSpec]) {
+		if (isPlainObject(nested) && typeof nested.name === "string") return nested.name;
+	}
+	return undefined;
+}
+
+// Put back the text a later context hook appended to Pi's rendered checkpoint, but
+// only where the rebuilt message is still exactly Pi's rendering of it.
+function restoreCheckpointText(content: unknown, original: unknown, text: string, end: number): unknown {
+	const fits = (rebuilt: string, sent: string) =>
+		rebuilt === text && sent.startsWith(text.slice(0, end) + "\n") && sent.endsWith(text.slice(end));
+	if (typeof content === "string" && typeof original === "string") return fits(content, original) ? original : undefined;
+	if (!Array.isArray(content) || !Array.isArray(original)) return undefined;
+	const index = content.findIndex((block, at) => {
+		const sent = original[at];
+		return isPlainObject(block) && typeof block.text === "string" && isPlainObject(sent) && typeof sent.text === "string" && fits(block.text, sent.text);
+	});
+	if (index < 0) return undefined;
+	const block = content[index];
+	const sent = original[index];
+	if (!isPlainObject(block) || !isPlainObject(sent)) return undefined;
+	return content.with(index, { ...block, text: sent.text });
+}
+
 // Reapply request-only changes to the fresh payload before checking the entire prefix.
-function restoreResponsesProjection(payload: Payload, prefix: CachedPrefix): void {
-	const { payload: captured, transcript, thinkingLevel } = prefix;
-	if (!transcript || !Array.isArray(captured.input) || !Array.isArray(payload.input)) return;
+function restoreRequestProjection(payload: Payload, prefix: CachedPrefix): void {
+	const { payload: captured, transcript, thinkingLevel, key } = prefix;
+	if (!transcript) return;
 
 	// Pi applies hiddenDeclarations after context_with_system. Only drop names from
 	// that transcript; keep the rebuilt definitions so edits and reordering still fail.
@@ -132,8 +161,14 @@ function restoreResponsesProjection(payload: Payload, prefix: CachedPrefix): voi
 		for (const message of transcript) {
 			if (message.role === "system") for (const tool of message.toolsAdded ?? []) hidden.add(tool.name);
 		}
-		for (const tool of captured.tools) if (isPlainObject(tool) && typeof tool.name === "string") hidden.delete(tool.name);
-		payload.tools = payload.tools.filter((tool) => !isPlainObject(tool) || typeof tool.name !== "string" || !hidden.has(tool.name));
+		for (const tool of captured.tools) {
+			const name = toolDeclarationName(tool);
+			if (name !== undefined) hidden.delete(name);
+		}
+		payload.tools = payload.tools.filter((tool) => {
+			const name = toolDeclarationName(tool);
+			return name === undefined || !hidden.has(name);
+		});
 	}
 
 	// A provider hook may override Pi's effort. Don't undo a subsequent thinking-level change.
@@ -146,22 +181,22 @@ function restoreResponsesProjection(payload: Payload, prefix: CachedPrefix): voi
 
 	// A later context hook can append a notice inside the previous checkpoint. Match
 	// Pi's rendering of that checkpoint, never an arbitrary user turn or an edited summary.
+	const items = payload[key];
+	const sentItems = captured[key];
+	if (!Array.isArray(items) || !Array.isArray(sentItems)) return;
 	const checkpoint = transcript.find((m) => m.role !== "system");
 	if (checkpoint?.role !== "compactionSummary" || !checkpoint.summary) return;
-	const index = payload.input.findIndex((item) => isPlainObject(item) && item.role === "user");
-	const item = payload.input[index];
-	const sent = captured.input[index];
-	if (!isPlainObject(item) || !isPlainObject(sent) || !Array.isArray(item.content) || !Array.isArray(sent.content)) return;
-	const block = item.content[0];
-	const original = sent.content[0];
-	if (!isPlainObject(block) || block.type !== "input_text" || !isPlainObject(original) || typeof original.text !== "string") return;
-	if (block.text === original.text) return;
 	const text = contentText(convertToLlm([checkpoint])[0].content);
 	const start = text.lastIndexOf(checkpoint.summary);
-	if (block.text !== text || start < 0) return;
+	if (start < 0) return;
 	const end = start + checkpoint.summary.length;
-	if (!original.text.startsWith(text.slice(0, end) + "\n") || !original.text.endsWith(text.slice(end))) return;
-	payload.input = payload.input.with(index, { ...item, content: item.content.with(0, { ...block, text: original.text }) });
+	const index = items.findIndex((item) => isPlainObject(item) && item.role === "user");
+	const item = items[index];
+	const sent = sentItems[index];
+	if (!isPlainObject(item) || !isPlainObject(sent)) return;
+	const content = restoreCheckpointText(item.content, sent.content, text, end);
+	if (content === undefined) return;
+	payload[key] = items.with(index, { ...item, content });
 }
 
 export function summaryPayload(
@@ -175,7 +210,7 @@ export function summaryPayload(
 	const sharedPrefix = shared !== params;
 	const missing = Object.keys(prefix.payload).filter((field) => !(field in shared));
 	const payload = { ...shared, ...Object.fromEntries(missing.map((field) => [field, prefix.payload[field]])) };
-	if (prefix.key === "input") restoreResponsesProjection(payload, prefix);
+	restoreRequestProjection(payload, prefix);
 	const mismatch = prefixMismatch(prefix.payload, payload, prefix.key, cacheNeutral);
 	return mismatch ? { ...mismatch, sharedPrefix } : { payload, sharedPrefix };
 }

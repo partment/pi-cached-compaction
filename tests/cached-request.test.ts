@@ -102,6 +102,61 @@ test("Responses reuses the tools and effort actually sent, without relaxing the 
 	assert.equal(reason(build({ ...rebuilt, input: [{ role: "user", content: "edited" }, ...input.slice(1)] })), "message 0 differs");
 });
 
+test("Chat Completions reuses the tools the model saw, including nested and custom declarations", () => {
+	const declared = (name: string) => ({ name, description: name, parameters: { type: "object" } });
+	const read = { type: "function", function: { name: "read", description: "Read a file" } };
+	const write = { type: "function", function: { name: "write", description: "Write a file" } };
+	const ask = { type: "function", function: { name: "ask_user_question", description: "Ask" } };
+	const code = { type: "custom", custom: { name: "codemode", description: "Run JS" } };
+	const transcript = [{ role: "system", toolsAdded: [declared("read"), declared("write"), declared("ask_user_question"), declared("codemode")] }, user("hi", 1)] as AgentMessage[];
+	const messages = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+	const captured = { model: "m", tools: [ask, code], messages };
+	const prefix = { key: "messages", payload: captured, transcript };
+	const input = [...messages, { role: "assistant", content: "hello" }, { role: "user", content: [{ type: "text", text: "summarize" }] }];
+	const rebuilt = { tools: [read, write, ask, code], model: "m", messages: input, max_tokens: 2000 };
+	const build = (params: unknown) => summaryPayload(params, prefix, undefined, none);
+	assert.deepEqual(build(rebuilt), { payload: { ...captured, messages: input, max_tokens: 2000 }, sharedPrefix: false });
+	assert.equal(rebuilt.tools.length, 4);
+	assert.equal(reason(build({ ...rebuilt, tools: [write, read, code, ask] })), 'request field "tools" differs');
+	assert.equal(reason(build({ ...rebuilt, tools: [read, write, ask, { ...code, custom: { ...code.custom, description: "changed" } }] })), 'request field "tools" differs');
+});
+
+test("Anthropic tool declarations keep the shape and order the model saw", () => {
+	const declared = (name: string) => ({ name, description: name, parameters: { type: "object" } });
+	const read = { name: "read", description: "Read", input_schema: { type: "object" } };
+	const ask = { name: "ask_user_question", description: "Ask", input_schema: { type: "object" } };
+	const other = { name: "run", description: "Run", input_schema: { type: "object" } };
+	const transcript = [{ role: "system", toolsAdded: [declared("read"), declared("ask_user_question"), declared("run")] }, user("hi", 1)] as AgentMessage[];
+	const messages = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+	const captured = { model: "claude", system: [{ type: "text", text: "sys" }], tools: [ask, other], messages };
+	const prefix = { key: "messages", payload: captured, transcript };
+	const input = [...messages, { role: "user", content: [{ type: "text", text: "summarize" }] }];
+	const rebuilt = { ...captured, tools: [read, ask, other], messages: input };
+	assert.deepEqual(summaryPayload(rebuilt, prefix, undefined, none), { payload: { ...captured, messages: input }, sharedPrefix: false });
+	assert.equal(reason(summaryPayload({ ...rebuilt, tools: [read, other, ask] }, prefix, undefined, none)), 'request field "tools" differs');
+});
+
+test("Chat Completions and Anthropic restore a notice a context hook appended to the checkpoint", () => {
+	const checkpoint = { role: "compactionSummary", summary: "saved work", timestamp: 1, tokensBefore: 100 } as const;
+	const turn = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+	const text = (summary: string) => contentText(convertToLlm([{ ...checkpoint, summary }])[0].content);
+	const assistant = { role: "assistant", content: "prior" };
+	const captured = { model: "m", messages: [turn(text("saved work\n\n[pi-repl-mode] REPL is still alive.")), assistant, turn("continue")] };
+	const prefix = { key: "messages", payload: captured, transcript: [checkpoint, user("continue", 2)] };
+	const instruction = turn("summarize");
+	const messages = [turn(text("saved work")), assistant, turn("continue"), instruction];
+	const build = (items: unknown[]) => summaryPayload({ model: "m", messages: items }, prefix, undefined, none);
+	assert.deepEqual(build(messages), { payload: { ...captured, messages: [...captured.messages, instruction] }, sharedPrefix: false });
+	assert.equal(reason(build(messages.with(0, turn(text("different"))))), "message 0 differs");
+	assert.equal(reason(build(messages.with(2, turn("edited")))), "message 2 differs");
+	const stringTurn = (value: string) => ({ role: "user", content: value });
+	const sent = { model: "m", messages: [stringTurn(text("saved work\n\n[pi-repl-mode] REPL is still alive."))] };
+	assert.deepEqual(
+		summaryPayload({ model: "m", messages: [stringTurn(text("saved work")), stringTurn("summarize")] }, { key: "messages", payload: sent, transcript: [checkpoint] }, undefined, none),
+		{ payload: { ...sent, messages: [...sent.messages, stringTurn("summarize")] }, sharedPrefix: false },
+	);
+});
+
 test("a later context hook can append to Pi's checkpoint, not replace it or edit a user message", () => {
 	const checkpoint = { role: "compactionSummary", summary: "saved work", timestamp: 1, tokensBefore: 100 } as const;
 	const turn = (text: string) => ({ role: "user", content: [{ type: "input_text", text }] });
