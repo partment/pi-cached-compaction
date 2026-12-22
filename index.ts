@@ -3,7 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { calculateCost, contentText, type Api, type AssistantMessage, type Model, type Usage } from "@earendil-works/pi-ai";
-import { convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { buildSessionProjection, convertToLlm, getAgentDir, getLastAssistantUsage, getLatestCompactionEntry, keyHint, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { cacheState, hasExplicitPromptCache, isKimiOnMoonshot, type CacheState } from "./cache-state.ts";
 import {
@@ -22,6 +22,7 @@ import {
 	type PrefixMismatch,
 } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
+import { REQUEST_SNAPSHOT_TYPE, requestSnapshot, restoreRequestFromSession } from "./session-restore.ts";
 import {
 	appendTrace,
 	comparison,
@@ -78,6 +79,13 @@ function traceUsage(usage: Usage): TraceUsage {
 	return { input: usage.input, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output, cost: usage.cost.total };
 }
 
+function applyPayloadHooks(payload: Payload, model: Model<Api>, cwd: string): Payload {
+	const sharedKey = sharedPrefixKey(model, cwd);
+	let next = sharedKey ? withSharedPrefixCache(payload, sharedKey) : payload;
+	if (isKimiOnMoonshot(model)) next = withKimiLongCache(next);
+	return next;
+}
+
 function applyRetention(preferLong: boolean, interactive: boolean): void {
 	const current = process.env.PI_CACHE_RETENTION;
 	if (current !== undefined && process.env[RETENTION_MARKER] !== current) return;
@@ -97,6 +105,9 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 
 	let pendingTranscript: AgentMessage[] | undefined;
 	let captured: CapturedRequest | undefined;
+	let restorePromise: Promise<void> | undefined;
+	let restoreToken = 0;
+	let restoreProblem: string | undefined;
 	let ticker: ReturnType<typeof setInterval> | undefined;
 	let expiryCompaction = false;
 	let compactionTrigger: Trigger | undefined;
@@ -143,7 +154,52 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	const forget = (ctx: ExtensionContext) => {
 		pendingTranscript = undefined;
 		captured = undefined;
+		restoreProblem = undefined;
+		restoreToken++;
+		restorePromise = undefined;
 		stopTimer(ctx);
+	};
+
+	const rememberSnapshot = (request: CapturedRequest, ctx: ExtensionContext) => {
+		if (!request.payload || request.model.api === BRIDGE_API) return;
+		try {
+			const projected = buildSessionProjection(ctx.sessionManager.getBranch()).messages;
+			const data = requestSnapshot(request.model, request.thinkingLevel, request.payload, request.transcript, projected);
+			if (data) pi.appendEntry(REQUEST_SNAPSHOT_TYPE, data);
+		} catch {
+			// A saved snapshot only helps restore after a restart; never fail a request over it.
+		}
+	};
+
+	const restoreFromSession = (ctx: ExtensionContext): Promise<void> => {
+		if (captured) return Promise.resolve();
+		if (restorePromise) return restorePromise;
+		const token = ++restoreToken;
+		let promise: Promise<void>;
+		promise = (async () => {
+			const model = ctx.model;
+			if (!model) return;
+			const restored = await restoreRequestFromSession(ctx, {
+				thinkingBudgets: pi.getSettings().thinkingBudgets,
+				preparePayload: (payload) => applyPayloadHooks(payload, model, ctx.cwd),
+			});
+			if (token !== restoreToken || captured) return;
+			if ("reason" in restored) {
+				restoreProblem = restored.reason;
+				return;
+			}
+			if (ctx.model?.provider !== restored.model.provider || ctx.model.id !== restored.model.id) return;
+			captured = restored;
+			restoreProblem = undefined;
+		})()
+			.catch((error) => {
+				if (token === restoreToken && !captured) restoreProblem = error instanceof Error ? error.message : String(error);
+			})
+			.finally(() => {
+				if (restorePromise === promise) restorePromise = undefined;
+			});
+		restorePromise = promise;
+		return promise;
 	};
 
 	const compactBeforeExpiry = (ctx: ExtensionContext, remainingMs: number) => {
@@ -219,20 +275,29 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
 		if (!ctx.model || !isPlainObject(event.payload)) return;
-		const sharedKey = sharedPrefixKey(ctx.model, ctx.cwd);
-		let payload = sharedKey ? withSharedPrefixCache(event.payload, sharedKey) : event.payload;
-		if (isKimiOnMoonshot(ctx.model)) payload = withKimiLongCache(payload);
-		if (transcript) captured = { transcript, payload, thinkingLevel: pi.getThinkingLevel(), model: ctx.model, at: Date.now() };
+		const payload = applyPayloadHooks(event.payload, ctx.model, ctx.cwd);
+		if (transcript) {
+			captured = { transcript, payload, thinkingLevel: pi.getThinkingLevel(), model: ctx.model, at: Date.now() };
+			restoreToken++;
+			restoreProblem = undefined;
+			rememberSnapshot(captured, ctx);
+		}
 		return payload === event.payload ? undefined : payload;
 	});
 	pi.on("message_start", (event, ctx) => {
 		const transcript = pendingTranscript;
 		pendingTranscript = undefined;
-		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) captured = { transcript, model: ctx.model, at: Date.now() };
+		if (transcript && event.message.role === "assistant" && ctx.model?.api === BRIDGE_API) {
+			captured = { transcript, model: ctx.model, at: Date.now() };
+			restoreToken++;
+			restoreProblem = undefined;
+		}
 	});
 	pi.on("session_start", (_event, ctx) => {
+		forget(ctx);
 		applyRetention(config.cacheRetention === "long", ctx.hasUI);
 		startTimer(ctx);
+		void restoreFromSession(ctx);
 	});
 	pi.on("agent_start", (_event, ctx) => stopTimer(ctx));
 	pi.on("agent_settled", (_event, ctx) => startTimer(ctx));
@@ -264,12 +329,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	pi.on("session_tree", (_event, ctx) => {
 		forget(ctx);
 		startTimer(ctx);
+		void restoreFromSession(ctx);
 	});
 	pi.on("session_shutdown", (_event, ctx) => stopTimer(ctx));
 
 	const checkCachedPath = (entries: SessionEntry[], model: Model<Api> | undefined): CachedPath | { reason: string } => {
 		const request = captured;
-		if (!request) return { reason: "no request since the session started or compacted, or since the model or branch changed" };
+		if (!request) {
+			return { reason: restoreProblem ? `the saved request could not be restored: ${restoreProblem}` : "no request since the session started or compacted, or since the model or branch changed" };
+		}
 		if (model?.provider !== request.model.provider || model.id !== request.model.id) return { reason: "the model changed since the last request" };
 		let prefix: CachedPrefix | undefined;
 		if (request.payload) {
@@ -286,6 +354,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_before_compact", async (event, ctx) => {
+		if (!captured) await restoreFromSession(ctx);
 		const fromExpiry = expiryCompaction;
 		const trigger: Trigger = fromExpiry ? "expiry" : event.reason;
 		compactionTrigger = trigger;
@@ -431,6 +500,7 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 				if (current && (await pi.setModel(current))) pi.setThinkingLevel(level);
 				return ctx.ui.notify(`Turned on OpenAI's cache options in ${path} for opencode-go/${flagless.join(", opencode-go/")}.`, "info");
 			}
+			if (!captured) await restoreFromSession(ctx);
 			const entries = ctx.sessionManager.getBranch();
 			const model = ctx.model;
 			const state = model && cacheState(model, entries);

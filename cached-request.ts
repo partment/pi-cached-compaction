@@ -13,7 +13,7 @@ import {
 
 const CONTEXT_FREE_ENTRY_TYPES = new Set(["custom", "label", "session_info", "usage", "thinking_level_change"]);
 const MESSAGE_ARRAY_KEYS = ["messages", "input"] as const;
-const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
+export const OUTPUT_LIMIT_KEYS = new Set(["max_tokens", "max_output_tokens", "max_completion_tokens"]);
 const PI_PROMPT_CHARS = 1_200;
 
 export type Payload = Record<string, unknown>;
@@ -122,7 +122,7 @@ export function withKimiLongCache(payload: Payload): Payload {
 
 // The declared tool's name in each shape Pi sends: Responses and Anthropic put it on
 // the tool, Chat Completions nest it under `function` or `custom`.
-function toolDeclarationName(tool: unknown): string | undefined {
+export function toolDeclarationName(tool: unknown): string | undefined {
 	if (!isPlainObject(tool)) return undefined;
 	if (typeof tool.name === "string") return tool.name;
 	for (const nested of [tool.function, tool.custom, tool.toolSpec]) {
