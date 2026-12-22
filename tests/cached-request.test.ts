@@ -136,6 +136,15 @@ test("Anthropic tool declarations keep the shape and order the model saw", () =>
 	assert.equal(reason(summaryPayload({ ...rebuilt, tools: [read, other, ask] }, prefix, undefined, none)), 'request field "tools" differs');
 });
 
+test("Anthropic OAuth's tool name casing doesn't bring hidden tools back", () => {
+	const transcript = [{ role: "system", content: "", toolsAdded: ["read", "edit", "codemode"].map((name) => ({ name, description: name, parameters: {} })), timestamp: 1 } as AgentMessage, user("hi", 2)];
+	const sent = [{ role: "user", content: "hi" }];
+	const captured = { model: "m", messages: sent, tools: [{ name: "Read" }, { name: "codemode" }] };
+	const rebuilt = { model: "m", messages: [...sent, { role: "user", content: "summarize" }], tools: [{ name: "Read" }, { name: "Edit" }, { name: "codemode" }] };
+	const result = summaryPayload(rebuilt, { payload: captured, key: "messages", transcript }, undefined, none);
+	assert.deepEqual("payload" in result ? result.payload.tools : result.reason, captured.tools);
+});
+
 test("Chat Completions and Anthropic restore a notice a context hook appended to the checkpoint", () => {
 	const checkpoint = { role: "compactionSummary", summary: "saved work", timestamp: 1, tokensBefore: 100 } as const;
 	const turn = (text: string) => ({ role: "user", content: [{ type: "text", text }] });

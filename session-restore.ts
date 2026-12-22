@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model, ThinkingBudgets, ThinkingLevel } from "@earendil-works/pi-ai";
+import { getCurrentTools, type Api, type Model, type ThinkingBudgets, type ThinkingLevel } from "@earendil-works/pi-ai";
 import { buildSessionProjection, convertToLlm, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { isPlainObject, messageArrayKey, OUTPUT_LIMIT_KEYS, toolDeclarationName, type Payload } from "./cached-request.ts";
+import { checkpointNotice, isPlainObject, messageArrayKey, OUTPUT_LIMIT_KEYS, toolDeclarationName, type Payload } from "./cached-request.ts";
 
 export const REQUEST_SNAPSHOT_TYPE = "cached-compaction-request";
 
@@ -29,6 +29,7 @@ export interface RequestSnapshot {
 	hiddenTools: string[];
 	digest: string;
 	transcriptPatch?: string;
+	checkpointNotice?: string;
 }
 
 export interface SnapshotLocation {
@@ -56,6 +57,7 @@ function parseSnapshot(data: unknown): RequestSnapshot | undefined {
 	if (!Array.isArray(data.hiddenTools) || !data.hiddenTools.every((name) => typeof name === "string")) return undefined;
 	if (data.thinkingLevel !== undefined && typeof data.thinkingLevel !== "string") return undefined;
 	if (data.transcriptPatch !== undefined && typeof data.transcriptPatch !== "string") return undefined;
+	if (data.checkpointNotice !== undefined && typeof data.checkpointNotice !== "string") return undefined;
 	return {
 		version: 1,
 		provider: data.provider,
@@ -64,6 +66,7 @@ function parseSnapshot(data: unknown): RequestSnapshot | undefined {
 		hiddenTools: data.hiddenTools,
 		digest: data.digest,
 		transcriptPatch: data.transcriptPatch,
+		checkpointNotice: data.checkpointNotice,
 	};
 }
 
@@ -189,20 +192,30 @@ function applyMessageChange(projected: AgentMessage | undefined, change: Message
 	return next as unknown as AgentMessage;
 }
 
-export function hiddenToolNames(payload: Payload, transcript: AgentMessage[]): string[] {
-	const declared = new Set<string>();
-	for (const message of transcript) {
-		if (message.role !== "system") continue;
-		for (const tool of message.toolsAdded ?? []) declared.add(tool.name);
-	}
-	const sent = new Set<string>();
-	if (Array.isArray(payload.tools)) {
-		for (const tool of payload.tools) {
+// Lowercase names of every tool the request declares: the top-level list, plus tools some
+// models take in the conversation. Anthropic OAuth requests change the names' casing.
+function sentToolNames(payload: Payload): Set<string> {
+	const names = new Set<string>();
+	const add = (tools: unknown) => {
+		if (!Array.isArray(tools)) return;
+		for (const tool of tools) {
 			const name = toolDeclarationName(tool);
-			if (name !== undefined) sent.add(name);
+			if (name !== undefined) names.add(name.toLowerCase());
 		}
+	};
+	add(payload.tools);
+	const key = messageArrayKey(payload);
+	for (const item of key ? (payload[key] as unknown[]) : []) {
+		if (!isPlainObject(item)) continue;
+		add(item.tools);
+		if (Array.isArray(item.content)) add(item.content.map((block) => (isPlainObject(block) && isPlainObject(block.tool) ? block.tool.definition : undefined)));
 	}
-	return [...declared].filter((name) => !sent.has(name)).sort();
+	return names;
+}
+
+export function hiddenToolNames(payload: Payload, transcript: AgentMessage[]): string[] {
+	const sent = sentToolNames(payload);
+	return getCurrentTools(convertToLlm(transcript)).map((tool) => tool.name).filter((name) => !sent.has(name.toLowerCase())).sort();
 }
 
 export function filterHiddenDeclarations(transcript: AgentMessage[], hiddenTools: readonly string[]): AgentMessage[] {
@@ -219,6 +232,14 @@ export function filterHiddenDeclarations(transcript: AgentMessage[], hiddenTools
 			...(removed.length > 0 ? { toolsRemoved: removed } : {}),
 		};
 	});
+}
+
+// Append the saved notice to the leading checkpoint, as the later context hook did.
+export function withCheckpointNotice(transcript: AgentMessage[], notice: string | undefined): AgentMessage[] {
+	const index = transcript.findIndex((message) => message.role !== "system");
+	const checkpoint = transcript[index];
+	if (!notice || checkpoint?.role !== "compactionSummary") return transcript;
+	return transcript.with(index, { ...checkpoint, summary: checkpoint.summary + notice });
 }
 
 function sortForDigest(value: unknown): unknown {
@@ -249,6 +270,7 @@ export function requestSnapshot(
 ): RequestSnapshot | undefined {
 	if (model.api === "pi-virtual" || model.api === "claude-bridge" || !messageArrayKey(payload)) return undefined;
 	const patch = projected ? transcriptPatch(projected, transcript) : undefined;
+	const notice = checkpointNotice(payload, transcript);
 	return {
 		version: 1,
 		provider: model.provider,
@@ -257,6 +279,7 @@ export function requestSnapshot(
 		hiddenTools: hiddenToolNames(payload, transcript),
 		digest: payloadDigest(payload),
 		...(patch ? { transcriptPatch: encodePatch(patch) } : {}),
+		...(notice ? { checkpointNotice: notice } : {}),
 	};
 }
 
@@ -304,7 +327,7 @@ export async function restoreRequestFromSession(ctx: ExtensionContext, options: 
 
 	const transcript = transcriptAtSnapshot(entries, snapshot.index, snapshot.data.transcriptPatch);
 	if (!transcript) return { reason: "the saved transcript is invalid" };
-	const filtered = filterHiddenDeclarations(transcript, snapshot.data.hiddenTools);
+	const filtered = withCheckpointNotice(filterHiddenDeclarations(transcript, snapshot.data.hiddenTools), snapshot.data.checkpointNotice);
 	const stop = new Error("pi-cached-compaction: dry run");
 	const dryFetch = (() => Promise.reject(stop)) as unknown as typeof fetch;
 	let built: Payload | undefined;

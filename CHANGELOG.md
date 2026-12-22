@@ -3,10 +3,10 @@
 ## [Unreleased]
 
 ### Added
-- **Cached compaction after a restart or resume** — Requests now leave a small `cached-compaction-request` snapshot entry on the session branch with the model, thinking level, hidden tools, a payload digest and any small transcript delta. On startup, resume, and branch switches the extension rebuilds the request with Pi's serializer and checks the digest, so a resumed session can still compact from its warm cache. Older sessions without a snapshot keep using Pi's compaction until the next request.
+- **Cached compaction after a restart or resume** — Requests now leave a small `cached-compaction-request` snapshot entry on the session branch with the model, thinking level, hidden tools, a payload digest, any small transcript delta, and any notice another extension appended to the previous summary, such as pi-repl-mode's. On startup, reload, resume, and branch switches the extension rebuilds the request with Pi's serializer and checks the digest, so a resumed session can still compact from its warm cache. Older sessions without a snapshot keep using Pi's compaction until the next request.
 
 ### Fixed
-- **Hidden tools on Chat Completions and Anthropic** — The summary request now restores tools that an extension hid from request declarations for every supported request shape (Responses, Chat Completions function and custom tools, Anthropic tool definitions), and restores notices appended to the previous checkpoint in `messages`. These requests previously failed the `tools` prefix check and fell back to Pi's own compaction.
+- **Hidden tools on Chat Completions and Anthropic** — The summary request now restores tools that an extension hid from request declarations for every supported request shape (Responses, Chat Completions function and custom tools, Anthropic tool definitions), and restores notices appended to the previous checkpoint in `messages`. These requests previously failed the `tools` prefix check and fell back to Pi's own compaction. Anthropic OAuth requests, which rename tools such as `read` to `Read`, are covered too.
 
 ## [0.2.0] - 2026-10-23
 

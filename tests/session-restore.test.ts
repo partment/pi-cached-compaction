@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { contentText, type Api, type Model } from "@earendil-works/pi-ai";
+import { buildSessionProjection, convertToLlm, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import {
 	filterHiddenDeclarations,
 	hiddenToolNames,
@@ -89,6 +89,66 @@ test("hidden tools are the declarations in the transcript that the provider did 
 	assert.deepEqual(filtered[0].role === "system" ? filtered[0].toolsRemoved : undefined, undefined);
 	const untouched = [user("hi", 1)];
 	assert.equal(filterHiddenDeclarations(untouched, []), untouched);
+});
+
+test("tools the request declares in the conversation or with another casing are not hidden", () => {
+	const transcript = [system(["read", "edit"]), user("hi", 2), { role: "system", content: "", toolsAdded: [{ name: "late", description: "late", parameters: {} }], timestamp: 3 } as AgentMessage];
+	const inPlace = {
+		"Chat Completions": { messages: [{ role: "system", tools: [{ type: "function", function: { name: "late" } }] }], tools: [{ type: "function", function: { name: "read" } }] },
+		Responses: { input: [{ type: "additional_tools", role: "developer", tools: [{ type: "function", name: "read" }, { type: "function", name: "late" }] }] },
+		"Anthropic OAuth": { messages: [{ role: "system", content: [{ type: "tool_addition", tool: { type: "tool_definition", definition: { name: "late" } } }] }], tools: [{ name: "Read" }] },
+	};
+	for (const [api, payload] of Object.entries(inPlace)) assert.deepEqual(hiddenToolNames(payload, transcript), ["edit"], api);
+
+	const removed = { role: "system", content: "", toolsRemoved: [{ name: "edit" }], timestamp: 4 } as AgentMessage;
+	assert.deepEqual(hiddenToolNames(inPlace.Responses, [...transcript, removed]), [], "a removed tool isn't hidden, so its removal is replayed");
+});
+
+test("a notice added after this extension saw the transcript is restored from the payload", async () => {
+	const notice = "\n\n[pi-repl-mode] The persistent Node.js REPL stayed alive across compaction.";
+	const entries = [
+		messageEntry("sys", null, system(["read", "codemode"]), "2026-01-01T00:00:00.000Z"),
+		messageEntry("u1", "sys", user("old", 2), "2026-01-01T00:00:01.000Z"),
+		messageEntry("u2", "u1", user("kept", 3), "2026-01-01T00:00:02.000Z"),
+		{ type: "compaction", id: "c", parentId: "u2", timestamp: "2026-01-01T00:00:03.000Z", summary: "SUMMARY", firstKeptEntryId: "u2", tokensBefore: 10 } as SessionEntry,
+	];
+	const transcript = buildSessionProjection(entries).messages;
+	const shapes: Record<string, (text: string) => unknown> = {
+		string: (text) => text,
+		text: (text) => [{ type: "text", text }],
+		input_text: (text) => [{ type: "input_text", text }],
+	};
+	for (const [name, content] of Object.entries(shapes)) {
+		const serialize = (messages: AgentMessage[]) => ({
+			model: "claude/test",
+			messages: convertToLlm(messages).flatMap((message) => (message.role === "system" ? [] : [{ role: message.role, content: content(contentText(message.content)) }])),
+			tools: [{ type: "function", function: { name: "codemode" } }],
+		});
+		const sent = serialize(transcript.map((message) => (message.role === "compactionSummary" ? { ...message, summary: message.summary + notice } : message)));
+		const data = requestSnapshot(fakeModel, "high", sent, transcript, transcript);
+		assert.equal(data?.checkpointNotice, notice, name);
+		assert.equal(data.transcriptPatch, undefined, name);
+
+		const restore = (snapshotData: RequestSnapshot) => {
+			const branch = [...entries, snapshotEntry("s", "c", snapshotData)];
+			return restoreRequestFromSession({
+				model: fakeModel,
+				sessionManager: { getBranch: () => branch, getSessionId: () => "session-1" },
+				modelRegistry: {
+					streamSimple: (_model: Model<Api>, context: { messages: AgentMessage[] }, options: { onPayload: (params: unknown) => void }) => {
+						assert.throws(() => options.onPayload(serialize(context.messages)));
+						return { result: async () => ({ stopReason: "error" }) };
+					},
+				},
+			} as unknown as ExtensionContext);
+		};
+		const restored = await restore(data);
+		assert.ok(!("reason" in restored), name);
+		assert.deepEqual(restored.payload, sent, name);
+		assert.deepEqual(restored.transcript, transcript, name);
+		assert.ok("reason" in (await restore({ ...data, checkpointNotice: "\n\nedited" })), "a different notice fails the digest");
+	}
+	assert.equal(requestSnapshot(fakeModel, "high", { messages: [{ role: "user", content: "edited" }] }, transcript, transcript)?.checkpointNotice, undefined);
 });
 
 test("a transcript patch restores a notice a context hook appended to the checkpoint", () => {

@@ -131,6 +131,35 @@ export function toolDeclarationName(tool: unknown): string | undefined {
 	return undefined;
 }
 
+interface RenderedCheckpoint {
+	text: string;
+	end: number;
+}
+
+// Pi's rendering of the transcript's leading checkpoint, and where its summary ends.
+function renderedCheckpoint(transcript: AgentMessage[]): RenderedCheckpoint | undefined {
+	const checkpoint = transcript.find((message) => message.role !== "system");
+	if (checkpoint?.role !== "compactionSummary" || !checkpoint.summary) return undefined;
+	const text = contentText(convertToLlm([checkpoint])[0].content);
+	const start = text.lastIndexOf(checkpoint.summary);
+	return start < 0 ? undefined : { text, end: start + checkpoint.summary.length };
+}
+
+// The text a later context hook appended to the checkpoint in the sent request. Extensions
+// loaded after this one add it once the transcript is captured, so only the payload has it.
+export function checkpointNotice(payload: Payload, transcript: AgentMessage[]): string | undefined {
+	const key = messageArrayKey(payload);
+	const checkpoint = renderedCheckpoint(transcript);
+	if (!key || !checkpoint) return undefined;
+	const { text, end } = checkpoint;
+	const item = (payload[key] as unknown[]).find((message) => isPlainObject(message) && message.role === "user");
+	if (!isPlainObject(item)) return undefined;
+	const blocks = typeof item.content === "string" ? [item.content] : Array.isArray(item.content) ? item.content.map((block) => (isPlainObject(block) ? block.text : undefined)) : [];
+	const sent = blocks.find((block): block is string => typeof block === "string" && block.startsWith(text.slice(0, end) + "\n") && block.endsWith(text.slice(end)));
+	const notice = sent?.slice(end, sent.length - (text.length - end));
+	return notice || undefined;
+}
+
 // Put back the text a later context hook appended to Pi's rendered checkpoint, but
 // only where the rebuilt message is still exactly Pi's rendering of it.
 function restoreCheckpointText(content: unknown, original: unknown, text: string, end: number): unknown {
@@ -157,17 +186,18 @@ function restoreRequestProjection(payload: Payload, prefix: CachedPrefix): void 
 	// Pi applies hiddenDeclarations after context_with_system. Only drop names from
 	// that transcript; keep the rebuilt definitions so edits and reordering still fail.
 	if (Array.isArray(captured.tools) && Array.isArray(payload.tools) && captured.tools.length < payload.tools.length) {
+		// Anthropic OAuth requests change the casing of some names.
 		const hidden = new Set<string>();
 		for (const message of transcript) {
-			if (message.role === "system") for (const tool of message.toolsAdded ?? []) hidden.add(tool.name);
+			if (message.role === "system") for (const tool of message.toolsAdded ?? []) hidden.add(tool.name.toLowerCase());
 		}
 		for (const tool of captured.tools) {
 			const name = toolDeclarationName(tool);
-			if (name !== undefined) hidden.delete(name);
+			if (name !== undefined) hidden.delete(name.toLowerCase());
 		}
 		payload.tools = payload.tools.filter((tool) => {
 			const name = toolDeclarationName(tool);
-			return name === undefined || !hidden.has(name);
+			return name === undefined || !hidden.has(name.toLowerCase());
 		});
 	}
 
@@ -184,12 +214,9 @@ function restoreRequestProjection(payload: Payload, prefix: CachedPrefix): void 
 	const items = payload[key];
 	const sentItems = captured[key];
 	if (!Array.isArray(items) || !Array.isArray(sentItems)) return;
-	const checkpoint = transcript.find((m) => m.role !== "system");
-	if (checkpoint?.role !== "compactionSummary" || !checkpoint.summary) return;
-	const text = contentText(convertToLlm([checkpoint])[0].content);
-	const start = text.lastIndexOf(checkpoint.summary);
-	if (start < 0) return;
-	const end = start + checkpoint.summary.length;
+	const checkpoint = renderedCheckpoint(transcript);
+	if (!checkpoint) return;
+	const { text, end } = checkpoint;
 	const index = items.findIndex((item) => isPlainObject(item) && item.role === "user");
 	const item = items[index];
 	const sent = sentItems[index];
