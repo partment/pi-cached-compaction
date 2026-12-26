@@ -22,7 +22,7 @@ import {
 	type PrefixMismatch,
 } from "./cached-request.ts";
 import { autoCompactionEnabled, loadConfig } from "./config.ts";
-import { REQUEST_SNAPSHOT_TYPE, requestSnapshot, restoreRequestFromSession } from "./session-restore.ts";
+import { filterHiddenDeclarations, hiddenToolNames, REQUEST_SNAPSHOT_TYPE, requestSnapshot, restoreRequestFromSession } from "./session-restore.ts";
 import {
 	appendTrace,
 	comparison,
@@ -407,9 +407,15 @@ export default function cachedCompaction(pi: ExtensionAPI) {
 		const requestInfo = { thinking: thinkingLevel, bridgeFork: prefix === undefined, toolChoiceNone: disableTools, sharedPrefix: false };
 		record.request = requestInfo;
 		const started = Date.now();
-		const sent = [...request.transcript, ...trailing, instruction];
+		let sent: AgentMessage[];
 		let response: AssistantMessage;
 		try {
+			// Responses can put declarations in additional_tools instead of payload.tools.
+			// Apply Pi's hidden declarations before the provider serializes either form.
+			const transcript = prefix
+				? filterHiddenDeclarations(request.transcript, hiddenToolNames(prefix.payload, request.transcript))
+				: request.transcript;
+			sent = [...transcript, ...trailing, instruction];
 			response = await ctx.modelRegistry
 				.streamSimple(request.model, { messages: convertToLlm(sent) }, {
 				reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
